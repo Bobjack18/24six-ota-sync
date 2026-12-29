@@ -151,7 +151,7 @@ def extract_version_and_verify(bundle_path: Path, work_dir: Path):
 def download_via_apkeep(out_dir: Path) -> Path:
     apkeep = find_apkeep()
     print(f"Downloading latest {PKG} via apkeep...")
-    subprocess.run([apkeep, "-a", PKG, "-d", "apk-pure", str(out_dir)], check=True)
+    subprocess.run([apkeep, "-a", PKG, "-d", "apk-pure", "-i", str(out_dir)], check=True)
     files = sorted(
         [p for p in out_dir.iterdir() if p.suffix.lower() in (".xapk", ".apk", ".zip")],
         key=lambda p: p.stat().st_mtime,
