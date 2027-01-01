@@ -165,6 +165,81 @@ def download_via_apkeep(out_dir: Path) -> Path:
     return files[0]
 
 
+def find_sdk_tool(name: str):
+    found = shutil.which(name) or (shutil.which(f"{name}.bat") if os.name == "nt" else None)
+    if found:
+        return found
+    for root_cand in [
+        Path(os.environ.get("ANDROID_HOME", "")),
+        Path(os.environ.get("ANDROID_SDK_ROOT", "")),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk",
+        Path("/usr/local/lib/android/sdk"),
+    ]:
+        bt_dir = root_cand / "build-tools"
+        if bt_dir.exists():
+            for bt in sorted(bt_dir.iterdir(), reverse=True):
+                cand = bt / (f"{name}.bat" if os.name == "nt" and name == "apksigner" else (f"{name}.exe" if os.name == "nt" else name))
+                if cand.exists():
+                    return str(cand)
+    return None
+
+
+def resign_bundle_if_configured(bundle_path: Path, work_dir: Path) -> Path:
+    """If SIGNING_KEYSTORE_PATH/PASS/ALIAS env vars are set, strip old META-INF and re-sign all APKs."""
+    ks = os.environ.get("SIGNING_KEYSTORE_PATH", "").strip()
+    pw = os.environ.get("SIGNING_KEYSTORE_PASS", "").strip()
+    alias = os.environ.get("SIGNING_KEY_ALIAS", "").strip()
+    if not (ks and pw and alias and Path(ks).exists()):
+        print("No signing keystore configured; uploading original signed APKs.")
+        return bundle_path
+
+    apksigner = find_sdk_tool("apksigner")
+    zipalign = find_sdk_tool("zipalign")
+    if not (apksigner and zipalign):
+        print("Warning: apksigner/zipalign not found; cannot re-sign, uploading original APKs.")
+        return bundle_path
+
+    in_dir = work_dir / "resign_in"
+    out_dir = work_dir / "resign_out"
+    in_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if bundle_path.suffix.lower() in (".xapk", ".zip"):
+        with zipfile.ZipFile(bundle_path, "r") as zf:
+            for member in zf.namelist():
+                if member.lower().endswith(".apk"):
+                    zf.extract(member, in_dir)
+    else:
+        shutil.copy2(bundle_path, in_dir / bundle_path.name)
+
+    for apk in sorted(in_dir.rglob("*.apk")):
+        unsigned = out_dir / f"unsigned_{apk.name}"
+        aligned = out_dir / apk.name
+        with zipfile.ZipFile(apk, "r") as zin, zipfile.ZipFile(unsigned, "w") as zout:
+            for item in zin.infolist():
+                if item.filename.upper().startswith("META-INF/") and (
+                    item.filename.upper().endswith((".SF", ".RSA", ".DSA", ".EC"))
+                    or item.filename.upper() == "META-INF/MANIFEST.MF"
+                ):
+                    continue
+                zout.writestr(item, zin.read(item.filename))
+        subprocess.run([zipalign, "-f", "-p", "4", str(unsigned), str(aligned)], check=True)
+        unsigned.unlink(missing_ok=True)
+        subprocess.run([
+            apksigner, "sign",
+            "--ks", ks,
+            "--ks-pass", f"pass:{pw}",
+            "--ks-key-alias", alias,
+            "--key-pass", f"pass:{pw}",
+            "--v1-signing-enabled", "true",
+            "--v2-signing-enabled", "true",
+            str(aligned),
+        ], check=True, shell=(os.name == "nt"))
+        print(f"Re-signed: {aligned.name}")
+
+    return out_dir
+
+
 def main():
     p = argparse.ArgumentParser(description="Auto-sync latest 24Six APK to Cloudflare R2 + Pages")
     p.add_argument("--local", help="Use a local .xapk/.apk/.zip instead of downloading via apkeep")
@@ -193,8 +268,9 @@ def main():
             print(f"[DRY RUN] Would upload {bundle} as version_code={new_ver} ({new_name})")
             return
 
+        upload_target = resign_bundle_if_configured(bundle, work)
         cmd = [
-            sys.executable, str(UPLOAD_SCRIPT), "r2", str(bundle),
+            sys.executable, str(UPLOAD_SCRIPT), "r2", str(upload_target),
             "--bucket", args.bucket,
             "--public-url", args.public_url,
             "--pages-project", args.pages_project,
