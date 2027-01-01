@@ -63,7 +63,16 @@ def package_update(src: Path, version_code: int, version_name: str, base_url: st
                 print(f"  + {apk.name} ({apk.stat().st_size:,} bytes)")
                 zf.write(apk, arcname=apk.name)
     elif src.suffix.lower() in (".zip", ".xapk"):
-        shutil.copy2(src, zip_path)
+        # Always extract and repackage flat .apk entries so OtaUpdater's PackageInstaller receives real APKs
+        with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zout:
+            apk_members = [m for m in zin.namelist() if m.lower().endswith(".apk")]
+            if not apk_members:
+                raise SystemExit(f"ERROR: No .apk files found inside {src}")
+            for member in sorted(apk_members):
+                name = Path(member).name
+                data = zin.read(member)
+                print(f"  + {name} ({len(data):,} bytes)")
+                zout.writestr(name, data)
     elif src.suffix.lower() == ".apk":
         with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
             zf.write(src, arcname=src.name)
